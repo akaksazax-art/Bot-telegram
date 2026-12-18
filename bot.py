@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
@@ -56,7 +57,7 @@ if config.local_api_url:
     session = AiohttpSession(api=TelegramAPIServer.from_base(config.local_api_url))
     log.info("🌐 Using Local Bot API: %s", config.local_api_url)
 
-bot = Bot(token=config.bot_token, session=session, parse_mode=ParseMode.HTML)
+bot = Bot(token=config.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 db = Database(config.db_path)
 storage = Storage(config.storage_dir)
