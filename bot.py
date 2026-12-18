@@ -1,513 +1,342 @@
 import asyncio
-import logging
+import html
+import json
 import os
+import re
+import shutil
 import sys
-from datetime import datetime
+import zipfile
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import (
-    CallbackQuery, FSInputFile, InlineKeyboardButton,
-    InlineKeyboardMarkup, Message,
+from aiogram.types import Message
+
+# ======== التوكن والأدمن (جاهزين) ========
+BOT_TOKEN = "9240937659:AAFnFyHy6SkKYpc_tWFWT3XCNDD6lcn6Btw"
+ADMIN_IDS = [8781171465]
+# ==========================================
+
+WORK_DIR = Path("hosted_bots").resolve()
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
 )
-from aiogram.dispatcher.middlewares.base import BaseMiddleware
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.client.session.aiohttp import AiohttpSession
-
-from config import config
-from db import Database
-from storage import Storage
-
-# ============ Logging ============
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-    handlers=[
-        logging.FileHandler("bot.log", encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
-    ],
-)
-log = logging.getLogger("storagebot")
-
-# ============ Helpers ============
-BLOCKED_EXT = {".exe", ".bat", ".cmd", ".msi", ".dll", ".scr", ".com"}
-
-def human_size(b: int) -> str:
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if b < 1024:
-            return f"{b:.2f} {unit}"
-        b /= 1024
-    return f"{b:.2f} PB"
-
-def sanitize(name: str) -> str:
-    name = name.strip().replace("\x00", "")
-    name = "".join(c for c in name if c.isprintable())
-    return name[:200] or "file"
-
-def is_blocked(name: str) -> bool:
-    return Path(name).suffix.lower() in BLOCKED_EXT
-
-# ============ Bot ============
-session = None
-if config.local_api_url:
-    session = AiohttpSession(api=TelegramAPIServer.from_base(config.local_api_url))
-    log.info("🌐 Using Local Bot API: %s", config.local_api_url)
-
-bot = Bot(token=config.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
-db = Database(config.db_path)
-storage = Storage(config.storage_dir)
 
-# ============ Middleware ============
-class UserMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        if hasattr(event, "from_user") and event.from_user:
-            user = await db.ensure_user(event.from_user.id, config.default_quota)
-            if user["banned"]:
-                if isinstance(event, Message):
-                    await event.answer("🚫 نتا محظور من البوت.")
-                return
-        return await handler(event, data)
+PROCS: dict[str, dict] = {}
 
-dp.message.middleware(UserMiddleware())
+def is_admin(msg: Message) -> bool:
+    return msg.from_user and msg.from_user.id in ADMIN_IDS
 
-# ============ Commands ============
-@dp.message(Command("start"))
+def clean_name(name: str) -> str:
+    name = re.sub(r"[^a-zA-Z0-9_-]", "_", name.strip())
+    return name[:35] or "bot"
+
+def find_main(project: Path) -> str | None:
+    for cand in ("main.py", "bot.py", "app.py", "run.py"):
+        if (project / cand).is_file():
+            return cand
+    for p in project.rglob("*.py"):
+        if p.name != "__init__.py" and ".venv" not in str(p):
+            return str(p.relative_to(project))
+    return None
+
+def safe_extract(zip_path: Path, dest: Path):
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            if ".." in name or name.startswith("/"):
+                continue
+            target = (dest / name).resolve()
+            if not str(target).startswith(str(dest.resolve())):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+def flatten_if_single_dir(project: Path):
+    items = [p for p in project.iterdir() if p.name != "__MACOSX"]
+    if len(items) == 1 and items[0].is_dir():
+        inner = items[0]
+        for child in inner.iterdir():
+            shutil.move(str(child), str(project / child.name))
+        inner.rmdir()
+
+def load_env_file(project: Path) -> dict:
+    env_extra = {}
+    dotenv = project / ".env"
+    if dotenv.is_file():
+        for line in dotenv.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env_extra[k.strip()] = v.strip().strip('"').strip("'")
+    return env_extra
+
+async def install_reqs(project: Path, status: Message) -> bool:
+    req = project / "requirements.txt"
+    if not req.is_file():
+        return True
+    await status.edit_text("📦 كنثبت المكتبات (`requirements.txt`)...")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "pip", "install", "--no-cache-dir", "-r", str(req),
+        cwd=str(project),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    out, _ = await proc.communicate()
+    if proc.returncode != 0:
+        tail = html.escape(out.decode(errors="ignore")[-1200:])
+        await status.edit_text(f"❌ فشل تثبيت المكتبات:\n<pre>{tail}</pre>")
+        return False
+    return True
+
+async def start_bot(name: str) -> tuple[bool, str]:
+    project = WORK_DIR / name
+    if not project.is_dir():
+        return False, "❌ البوت ما موجودش."
+
+    info = PROCS.get(name)
+    if info and info.get("proc") and info["proc"].returncode is None:
+        return False, "⚠️ البوت خدام من قبل."
+
+    main_file = (info or {}).get("main") or find_main(project)
+    if not main_file or not (project / main_file).is_file():
+        return False, f"❌ ما لقيتش ملف رئيسي. استعمل:\n<code>/setmain {name} main.py</code>"
+
+    env = os.environ.copy()
+    env.update(load_env_file(project))
+
+    log_path = project / "bot.log"
+    log_file = open(log_path, "ab")
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-u", main_file,
+        cwd=str(project),
+        stdout=log_file,
+        stderr=asyncio.subprocess.STDOUT,
+        env=env,
+    )
+    log_file.close()
+
+    PROCS[name] = {"proc": proc, "main": main_file}
+    (project / ".meta.json").write_text(
+        json.dumps({"main": main_file, "auto": True}), encoding="utf-8"
+    )
+
+    await asyncio.sleep(1.5)
+    if proc.returncode is not None:
+        return False, f"❌ طاح فوراً (كود {proc.returncode}). شوف:\n<code>/logs {name}</code>"
+
+    return True, f"🚀 تشغل <code>{name}</code> (PID {proc.pid})"
+
+async def stop_proc(name: str) -> bool:
+    info = PROCS.get(name)
+    if not info or not info.get("proc") or info["proc"].returncode is not None:
+        return False
+    info["proc"].terminate()
+    try:
+        await asyncio.wait_for(info["proc"].wait(), timeout=5)
+    except asyncio.TimeoutError:
+        info["proc"].kill()
+    info["proc"] = None
+    return True
+
+# ================= الأوامر =================
+
+@dp.message(Command("start", "help"))
 async def cmd_start(msg: Message):
-    user = await db.get_user(msg.from_user.id)
-    used = user["used"]
-    quota = user["quota"] or config.default_quota
-    pct = (used / quota * 100) if quota else 0
-    bar_len = 20
-    filled = int(bar_len * pct / 100)
-    bar = "█" * filled + "░" * (bar_len - filled)
-
+    if not is_admin(msg):
+        return await msg.answer("🚫 هاد البوت خاص بالأدمن فقط.")
     await msg.answer(
-        "📁 <b>بوت التخزين</b>\n\n"
-        "صيفط أي ملف (Document/فيديو/صورة/صوت) وسأخزنو.\n"
-        "ملفات zip كتتفك أوتوماتيكياً.\n\n"
-        f"📊 <code>{bar}</code> {pct:.1f}%\n"
-        f"💾 <code>{human_size(used)} / {human_size(quota)}</code>\n\n"
+        "🖥 <b>مدير استضافة البوتات</b>\n\n"
+        "1️⃣ صيفط البوت ديالك كملف <b>.zip</b> (فيه مثلاً <code>main.py</code> + <code>requirements.txt</code> + <code>.env</code> إلا كان).\n"
+        "2️⃣ البوت كيفك الملف، يثبت المكتبات، ويوجد البوت.\n"
+        "3️⃣ تشغلو بـ <code>/run الاسم</code>.\n\n"
         "<b>الأوامر:</b>\n"
-        "/get [كود] — تحميل\n"
-        "/list [صفحة] — ملفاتك\n"
-        "/search [نص] — بحث\n"
-        "/delete [كود] — حذف\n"
-        "/stats — إحصائياتك\n"
-        "/help — مساعدة"
-    )
-
-@dp.message(Command("help"))
-async def cmd_help(msg: Message):
-    await msg.answer(
-        "📖 <b>المساعدة</b>\n\n"
-        "📤 <b>الرفع:</b> Paperclip → File\n"
-        "📥 <b>التحميل:</b> <code>/get الكود</code>\n"
-        "🔍 <b>البحث:</b> <code>/search اسم</code>\n"
-        "🗑 <b>الحذف:</b> <code>/delete الكود</code>\n\n"
-        "📦 ملفات zip كتتفك أوتوماتيكياً.\n"
-        f"⚠️ الحد الأقصى: {human_size(config.max_file_size)}\n"
-        f"🚫 ممنوع: {', '.join(sorted(BLOCKED_EXT))}"
-    )
-
-@dp.message(Command("stats"))
-async def cmd_stats(msg: Message):
-    user = await db.get_user(msg.from_user.id)
-    used = user["used"]
-    quota = user["quota"] or config.default_quota
-
-    st = os.statvfs(config.storage_dir)
-    disk_free = st.f_bavail * st.f_frsize
-    disk_total = st.f_blocks * st.f_frsize
-
-    await msg.answer(
-        "📊 <b>إحصائياتك</b>\n\n"
-        f"💾 استعملت: <code>{human_size(used)}</code>\n"
-        f"📦 الحصة: <code>{human_size(quota)}</code>\n"
-        f"🆓 باقي: <code>{human_size(max(0, quota - used))}</code>\n\n"
-        f"🖥 <b>القرص الكلي:</b>\n"
-        f"   مستعمل: <code>{human_size(disk_total - disk_free)}</code>\n"
-        f"   فارغ:   <code>{human_size(disk_free)}</code>\n"
-        f"   الكل:   <code>{human_size(disk_total)}</code>"
+        "/list — لائحة البوتات\n"
+        "/run الاسم — تشغيل\n"
+        "/stop الاسم — إيقاف\n"
+        "/restart الاسم — إعادة تشغيل\n"
+        "/logs الاسم — اللوغات\n"
+        "/setmain الاسم main.py — تحديد الملف الرئيسي\n"
+        "/delete الاسم — حذف"
     )
 
 @dp.message(Command("list"))
-async def cmd_list(msg: Message, command: CommandObject):
-    page = 1
-    if command.args:
-        try:
-            page = max(1, int(command.args.split()[0]))
-        except ValueError:
-            pass
-    per_page = 15
-    files = await db.get_user_files(
-        msg.from_user.id, limit=per_page + 1, offset=(page - 1) * per_page
-    )
-    if not files:
-        return await msg.answer("📭 ما عندك حتى ملف.")
-
-    has_next = len(files) > per_page
-    files = files[:per_page]
-
-    lines = [f"📂 <b>ملفاتك — صفحة {page}</b>\n"]
-    for f in files:
-        ext = f["filename"].rsplit(".", 1)[-1].lower() if "." in f["filename"] else ""
-        icon = {"zip": "📦", "py": "🐍", "txt": "📄", "pdf": "📕",
-                "jpg": "🖼", "png": "🖼", "mp4": "🎬", "mp3": "🎵"}.get(ext, "📎")
-        lines.append(
-            f"{icon} <code>{f['id']}</code> — {f['filename']}\n"
-            f"   └ {human_size(f['size'])}"
-        )
-
-    buttons = []
-    if page > 1:
-        buttons.append(InlineKeyboardButton(text="◀️", callback_data=f"list:{page-1}"))
-    if has_next:
-        buttons.append(InlineKeyboardButton(text="▶️", callback_data=f"list:{page+1}"))
-    kb = InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
-
-    await msg.answer("\n".join(lines), reply_markup=kb)
-
-@dp.callback_query(F.data.startswith("list:"))
-async def cb_list(cb: CallbackQuery):
-    page = int(cb.data.split(":")[1])
-    per_page = 15
-    files = await db.get_user_files(
-        cb.from_user.id, limit=per_page + 1, offset=(page - 1) * per_page
-    )
-    if not files:
-        await cb.answer("📭 ما كاين ملفات.")
+async def cmd_list(msg: Message):
+    if not is_admin(msg):
         return
+    dirs = sorted([p for p in WORK_DIR.iterdir() if p.is_dir()])
+    if not dirs:
+        return await msg.answer("📭 ما كاين حتى بوت. صيفط ملف <code>.zip</code>.")
 
-    has_next = len(files) > per_page
-    files = files[:per_page]
-
-    lines = [f"📂 <b>ملفاتك — صفحة {page}</b>\n"]
-    for f in files:
-        lines.append(f"📎 <code>{f['id']}</code> — {f['filename']} ({human_size(f['size'])})")
-
-    buttons = []
-    if page > 1:
-        buttons.append(InlineKeyboardButton(text="◀️", callback_data=f"list:{page-1}"))
-    if has_next:
-        buttons.append(InlineKeyboardButton(text="▶️", callback_data=f"list:{page+1}"))
-    kb = InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
-
-    try:
-        await cb.message.edit_text("\n".join(lines), reply_markup=kb)
-    except TelegramBadRequest:
-        pass
-    await cb.answer()
-
-@dp.message(Command("search"))
-async def cmd_search(msg: Message, command: CommandObject):
-    if not command.args:
-        return await msg.answer("❌ <code>/search اسم_الملف</code>")
-    results = await db.search(msg.from_user.id, command.args.strip())
-    if not results:
-        return await msg.answer(f"🔍 ما لقيتش: <code>{command.args}</code>")
-    lines = [f"🔍 <b>نتائج ({len(results)}):</b>\n"]
-    for f in results:
-        lines.append(f"📎 <code>{f['id']}</code> — {f['filename']} ({human_size(f['size'])})")
+    lines = ["📂 <b>البوتات:</b>\n"]
+    for d in dirs:
+        info = PROCS.get(d.name, {})
+        proc = info.get("proc")
+        running = proc is not None and proc.returncode is None
+        state = "🟢 خدام" if running else "🔴 واقف"
+        main = info.get("main") or find_main(d) or "?"
+        lines.append(f"• <code>{d.name}</code> — {state} (<code>{html.escape(main)}</code>)")
     await msg.answer("\n".join(lines))
 
-@dp.message(Command("get"))
-async def cmd_get(msg: Message, command: CommandObject):
-    if not command.args:
-        return await msg.answer("❌ <code>/get الكود</code>")
-    info = await db.get_file(command.args.strip())
-    if not info:
-        return await msg.answer("❌ ما لقيتوش.")
-    if info["user_id"] != msg.from_user.id and msg.from_user.id not in config.admin_ids:
-        return await msg.answer("🚫 ماشي ديالك.")
+@dp.message(Command("run"))
+async def cmd_run(msg: Message, command: CommandObject):
+    if not is_admin(msg) or not command.args:
+        return await msg.answer("❌ <code>/run الاسم</code>")
+    name = clean_name(command.args)
+    ok, text = await start_bot(name)
+    await msg.answer(text)
 
-    path = Path(info["path"])
-    if not path.exists():
-        return await msg.answer("⚠️ الملف تلف ولا تحيد.")
+@dp.message(Command("stop"))
+async def cmd_stop(msg: Message, command: CommandObject):
+    if not is_admin(msg) or not command.args:
+        return await msg.answer("❌ <code>/stop الاسم</code>")
+    name = clean_name(command.args)
+    if await stop_proc(name):
+        await msg.answer(f"🛑 وقفت <code>{name}</code>")
+    else:
+        await msg.answer("⚠️ البوت واقف أصلاً.")
 
-    status = await msg.answer("⏳ كنصيفط...")
-    try:
-        await msg.answer_document(FSInputFile(path, filename=info["filename"]))
-        await status.delete()
-    except Exception as e:
-        log.exception("get failed")
-        await status.edit_text(f"❌ خطأ: <code>{str(e)[:200]}</code>")
+@dp.message(Command("restart"))
+async def cmd_restart(msg: Message, command: CommandObject):
+    if not is_admin(msg) or not command.args:
+        return await msg.answer("❌ <code>/restart الاسم</code>")
+    name = clean_name(command.args)
+    await stop_proc(name)
+    ok, text = await start_bot(name)
+    await msg.answer(text)
+
+@dp.message(Command("logs"))
+async def cmd_logs(msg: Message, command: CommandObject):
+    if not is_admin(msg) or not command.args:
+        return await msg.answer("❌ <code>/logs الاسم</code>")
+    name = clean_name(command.args)
+    log_path = WORK_DIR / name / "bot.log"
+    if not log_path.is_file():
+        return await msg.answer("📭 ما كاين حتى لوغ.")
+    text = log_path.read_text(encoding="utf-8", errors="ignore")[-3000:]
+    if not text.strip():
+        text = "فارغ"
+    await msg.answer(f"📜 <b>لوغات {name}:</b>\n<pre>{html.escape(text)}</pre>")
+
+@dp.message(Command("setmain"))
+async def cmd_setmain(msg: Message, command: CommandObject):
+    if not is_admin(msg) or not command.args:
+        return await msg.answer("❌ <code>/setmain الاسم main.py</code>")
+    parts = command.args.split(maxsplit=1)
+    if len(parts) < 2:
+        return await msg.answer("❌ <code>/setmain الاسم main.py</code>")
+    name = clean_name(parts[0])
+    main_file = parts[1].strip()
+    project = WORK_DIR / name
+    if not (project / main_file).is_file():
+        return await msg.answer("❌ الملف ما كاينش داخل مجلد البوت.")
+    PROCS.setdefault(name, {})["main"] = main_file
+    (project / ".meta.json").write_text(
+        json.dumps({"main": main_file, "auto": True}), encoding="utf-8"
+    )
+    await msg.answer(f"✅ الملف الرئيسي ولى <code>{html.escape(main_file)}</code>")
 
 @dp.message(Command("delete"))
 async def cmd_delete(msg: Message, command: CommandObject):
-    if not command.args:
-        return await msg.answer("❌ <code>/delete الكود</code>")
-    info = await db.get_file(command.args.strip())
-    if not info:
-        return await msg.answer("❌ ما لقيتوش.")
-    if info["user_id"] != msg.from_user.id and msg.from_user.id not in config.admin_ids:
-        return await msg.answer("🚫 ماشي ديالك.")
+    if not is_admin(msg) or not command.args:
+        return await msg.answer("❌ <code>/delete الاسم</code>")
+    name = clean_name(command.args)
+    await stop_proc(name)
+    PROCS.pop(name, None)
+    project = WORK_DIR / name
+    if project.is_dir():
+        shutil.rmtree(project, ignore_errors=True)
+    await msg.answer(f"🗑 تمسح <code>{name}</code>")
 
-    try:
-        Path(info["path"]).unlink(missing_ok=True)
-    except Exception:
-        pass
-    await db.delete_file(info["id"])
-    await msg.answer(f"🗑 تحيد: <code>{info['id']}</code>")
-
-# ============ Admin ============
-@dp.message(Command("admin"))
-async def cmd_admin(msg: Message):
-    if msg.from_user.id not in config.admin_ids:
-        return
-    s = await db.get_stats()
-    st = os.statvfs(config.storage_dir)
-    free = st.f_bavail * st.f_frsize
-    total = st.f_blocks * st.f_frsize
-
-    await msg.answer(
-        "👑 <b>لوحة الإدارة</b>\n\n"
-        f"📦 ملفات: <code>{s['files']}</code>\n"
-        f"👥 مستخدمين: <code>{s['users']}</code>\n"
-        f"💾 حجم: <code>{human_size(s['bytes'])}</code>\n"
-        f"🖥 قرص: <code>{human_size(total - free)} / {human_size(total)}</code>\n\n"
-        "/setquota [uid] [GB]\n"
-        "/ban [uid] | /unban [uid]\n"
-        "/cleanup [أيام]"
-    )
-
-@dp.message(Command("setquota"))
-async def cmd_setquota(msg: Message, command: CommandObject):
-    if msg.from_user.id not in config.admin_ids:
-        return
-    try:
-        uid, gb = command.args.split()
-        await db.set_quota(int(uid), int(gb) * 1024**3)
-        await msg.answer(f"✅ حصة {uid} = {gb} GB")
-    except Exception:
-        await msg.answer("❌ <code>/setquota uid GB</code>")
-
-@dp.message(Command("ban"))
-async def cmd_ban(msg: Message, command: CommandObject):
-    if msg.from_user.id not in config.admin_ids:
-        return
-    try:
-        await db.ban_user(int(command.args), True)
-        await msg.answer(f"🚫 حظرت {command.args}")
-    except Exception:
-        await msg.answer("❌ <code>/ban uid</code>")
-
-@dp.message(Command("unban"))
-async def cmd_unban(msg: Message, command: CommandObject):
-    if msg.from_user.id not in config.admin_ids:
-        return
-    try:
-        await db.ban_user(int(command.args), False)
-        await msg.answer(f"✅ رفعت الحظر على {command.args}")
-    except Exception:
-        await msg.answer("❌ <code>/unban uid</code>")
-
-@dp.message(Command("cleanup"))
-async def cmd_cleanup(msg: Message, command: CommandObject):
-    if msg.from_user.id not in config.admin_ids:
-        return
-    try:
-        days = int(command.args)
-    except Exception:
-        return await msg.answer("❌ <code>/cleanup أيام</code>")
-    status = await msg.answer("🧹 كننظف...")
-    count, size = await db.cleanup_old(days)
-    await status.edit_text(f"✅ تحيدو {count} ملف ({human_size(size)})")
-
-# ============ File upload ============
-async def handle_upload(msg: Message, file_id: str, filename: str, file_size: int):
-    if is_blocked(filename):
-        return await msg.answer(f"🚫 نوع الملف ممنوع: <code>{Path(filename).suffix}</code>")
-
-    if not await db.rate_check(msg.from_user.id, config.rate_limit_per_min):
-        return await msg.answer("⏳ بطّأ شوية، جرب بعد دقيقة.")
-
-    if file_size > config.max_file_size:
-        return await msg.answer(
-            f"❌ الملف كبير: {human_size(file_size)}\n"
-            f"الحد: {human_size(config.max_file_size)}"
-        )
-
-    ok, used, quota = await db.check_quota(
-        msg.from_user.id, file_size, config.default_quota
-    )
-    if not ok:
-        return await msg.answer(
-            f"❌ تجاوزت الحصة!\n"
-            f"استعملت: {human_size(used)}\n"
-            f"الحصة: {human_size(quota)}"
-        )
-
-    filename = sanitize(filename)
-    status = await msg.answer("⏳ كنحمل...")
-
-    try:
-        tg_file = await bot.get_file(file_id)
-        fid = storage.generate_id(msg.from_user.id, filename, datetime.utcnow().isoformat())
-        dest = config.storage_dir / f"{fid}_{filename}"
-
-        stream = await bot.download_file(tg_file.file_path)
-        file_hash, total = await storage.save_stream(stream, dest)
-
-        # dedup
-        existing = await db.find_by_hash(file_hash, msg.from_user.id)
-        if existing:
-            dest.unlink(missing_ok=True)
-            await status.edit_text(
-                f"♻️ <b>الملف موجود من قبل!</b>\n\n"
-                f"🆔 <code>{existing['id']}</code>\n"
-                f"📄 {existing['filename']}\n"
-                f"📦 {human_size(existing['size'])}"
-            )
-            return
-
-        await db.add_file(
-            fid, msg.from_user.id, filename, total,
-            file_hash, file_id, str(dest),
-        )
-        log.info("Uploaded: %s (%s) by %s", fid, human_size(total), msg.from_user.id)
-
-        await status.edit_text(
-            f"✅ <b>تخزن!</b>\n\n"
-            f"🆔 <code>{fid}</code>\n"
-            f"📄 {filename}\n"
-            f"📦 {human_size(total)}\n\n"
-            f"<code>/get {fid}</code>"
-        )
-    except Exception as e:
-        log.exception("upload failed")
-        try:
-            await status.edit_text(f"❌ خطأ: <code>{str(e)[:200]}</code>")
-        except Exception:
-            pass
+# ================= استقبال البوتات =================
 
 @dp.message(F.document)
 async def on_document(msg: Message):
+    if not is_admin(msg):
+        return await msg.answer("🚫 غير الأدمن.")
+
     doc = msg.document
-    name = sanitize(doc.file_name or f"file_{doc.file_id[:8]}")
-    if name.lower().endswith(".zip"):
-        await handle_zip(msg, doc.file_id, name, doc.file_size or 0)
-    else:
-        await handle_upload(msg, doc.file_id, name, doc.file_size or 0)
+    filename = doc.file_name or "bot.zip"
+    if not (filename.endswith(".zip") or filename.endswith(".py") or filename.endswith(".txt")):
+        return await msg.answer("❌ صيفط البوت كملف <code>.zip</code> (أو <code>.py</code>).")
 
-async def handle_zip(msg: Message, file_id: str, filename: str, file_size: int):
-    if not await db.rate_check(msg.from_user.id, config.rate_limit_per_min):
-        return await msg.answer("⏳ بطّأ شوية.")
-    if file_size > config.max_file_size:
-        return await msg.answer(f"❌ الـ zip كبير: {human_size(file_size)}")
-
-    status = await msg.answer("📦 كنحمل الـ zip...")
+    status = await msg.answer("⏳ كنحمل الملف...")
     try:
-        tg_file = await bot.get_file(file_id)
-        fid = storage.generate_id(msg.from_user.id, filename, datetime.utcnow().isoformat())
-        zip_path = config.storage_dir / f"zip_{fid}.zip"
+        tg_file = await bot.get_file(doc.file_id)
+        raw = await bot.download_file(tg_file.file_path)
+        data = raw.getvalue()
 
-        stream = await bot.download_file(tg_file.file_path)
-        _, total = await storage.save_stream(stream, zip_path)
+        base_name = clean_name(Path(filename).stem)
+        project = WORK_DIR / base_name
+        project.mkdir(parents=True, exist_ok=True)
 
-        await status.edit_text("📦 كنفك الـ zip...")
-        extract_dir = config.storage_dir / f"zip_{fid}"
-
-        try:
-            extracted = await storage.extract_zip(zip_path, extract_dir)
-        except Exception as e:
+        if filename.endswith(".zip"):
+            zip_path = project / "upload.zip"
+            zip_path.write_bytes(data)
+            await status.edit_text("📦 كنفك الـ zip...")
+            safe_extract(zip_path, project)
             zip_path.unlink(missing_ok=True)
-            return await status.edit_text(f"❌ فك الـ zip فشل: <code>{e}</code>")
+            flatten_if_single_dir(project)
+        else:
+            (project / filename).write_bytes(data)
 
-        if not extracted:
-            zip_path.unlink(missing_ok=True)
-            return await status.edit_text("❌ الـ zip فارغ.")
+        if not await install_reqs(project, status):
+            return
 
-        codes = []
-        total_added = 0
-        skipped = 0
-
-        for p in extracted:
-            if not p.is_file():
-                continue
-            rel = str(p.relative_to(extract_dir))
-            if is_blocked(rel):
-                p.unlink(missing_ok=True)
-                skipped += 1
-                continue
-            child_size = p.stat().st_size
-            ok, _, _ = await db.check_quota(
-                msg.from_user.id, child_size, config.default_quota
+        main_file = find_main(project)
+        if main_file:
+            PROCS.setdefault(base_name, {})["main"] = main_file
+            (project / ".meta.json").write_text(
+                json.dumps({"main": main_file, "auto": True}), encoding="utf-8"
             )
-            if not ok:
-                p.unlink(missing_ok=True)
-                skipped += 1
-                continue
-
-            child_fid = storage.generate_id(msg.from_user.id, rel, fid)
-            await db.add_file(
-                child_fid, msg.from_user.id, rel, child_size,
-                None, None, str(p), source="zip", parent_zip=fid,
-            )
-            total_added += child_size
-            codes.append(f"<code>{child_fid}</code> — {rel}")
-
-        zip_path.unlink(missing_ok=True)
-        try:
-            extract_dir.rmdir()
-        except OSError:
-            pass
-
-        preview = "\n".join(codes[:20])
-        more = f"\n... و {len(codes) - 20} ملف آخر" if len(codes) > 20 else ""
-        skip_msg = f"\n⚠️ {skipped} ملف تخطى (حجم/نوع)" if skipped else ""
 
         await status.edit_text(
-            f"✅ <b>تفك الـ zip!</b>\n\n"
-            f"📦 {len(codes)} ملف — {human_size(total_added)}{skip_msg}\n\n"
-            f"{preview}{more}\n\n"
-            "<code>/get الكود</code>"
+            f"✅ <b>ترفع البوت!</b>\n\n"
+            f"📛 الاسم: <code>{base_name}</code>\n"
+            f"📄 الملف الرئيسي: <code>{html.escape(main_file or 'ما لقيتش')}</code>\n\n"
+            f"شغلو: <code>/run {base_name}</code>\n"
+            f"إلا بغيتي تبدل الملف الرئيسي: <code>/setmain {base_name} main.py</code>"
         )
     except Exception as e:
-        log.exception("zip failed")
-        try:
-            await status.edit_text(f"❌ خطأ: <code>{str(e)[:200]}</code>")
-        except Exception:
-            pass
+        await status.edit_text(f"❌ خطأ: <code>{html.escape(str(e)[:300])}</code>")
 
-@dp.message(F.video | F.audio | F.voice | F.photo)
-async def on_media(msg: Message):
-    if msg.video:
-        fid, name, size = msg.video.file_id, msg.video.file_name or "video.mp4", msg.video.file_size or 0
-    elif msg.audio:
-        fid, name, size = msg.audio.file_id, msg.audio.file_name or "audio.mp3", msg.audio.file_size or 0
-    elif msg.voice:
-        fid, name, size = msg.voice.file_id, "voice.ogg", msg.voice.file_size or 0
-    else:
-        photo = msg.photo[-1]
-        fid, name, size = photo.file_id, "photo.jpg", photo.file_size or 0
-    await handle_upload(msg, fid, name, size)
-
-# ============ Fallback ============
 @dp.message(F.text & ~F.text.startswith("/"))
 async def on_text(msg: Message):
-    await msg.answer("📎 صيفط الملف كـ Document باش نخزنو.\n/help للمساعدة.")
+    if is_admin(msg):
+        await msg.answer("📎 صيفط البوت ديالك كملف <b>.zip</b> باش نستضيفو.")
 
-# ============ Main ============
+# ================= التشغيل =================
+
+async def auto_start_all():
+    for d in WORK_DIR.iterdir():
+        if not d.is_dir():
+            continue
+        meta_p = d / ".meta.json"
+        if meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                if meta.get("auto") and (d / meta.get("main", "")).is_file():
+                    PROCS.setdefault(d.name, {})["main"] = meta["main"]
+                    await start_bot(d.name)
+            except Exception:
+                pass
+
 async def main():
-    await db.init()
-    log.info("✅ DB ready: %s", config.db_path)
-    log.info("📁 Storage: %s", config.storage_dir)
-    log.info("👑 Admins: %s", config.admin_ids)
-    log.info("🚀 Starting polling...")
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await db.close()
-        await bot.session.close()
-        log.info("👋 Stopped")
+    print("🚀 Bot Hosting Manager started", flush=True)
+    await auto_start_all()
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        log.info("Interrupted")
+    asyncio.run(main())
